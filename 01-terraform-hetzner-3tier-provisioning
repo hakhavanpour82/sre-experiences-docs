@@ -1,0 +1,102 @@
+# Phase 1: Provisioning a Zero-Trust 3-Tier Infrastructure on Hetzner Cloud with Terraform
+
+## Context
+
+This documents the infrastructure provisioning phase of a broader SRE/DevOps lab environment built to practice systematic troubleshooting and to demonstrate real infrastructure decision-making (not just command execution).
+
+**Stack:** Terraform, Hetzner Cloud (hcloud provider), Ansible (config management, next phase), WSL2 on Windows as the control machine.
+
+**Target architecture:** Classic 3-tier setup —
+- `lb01` — HAProxy load balancer, the only public entry point
+- `app01`, `app02` — application nodes, private-network only
+- `db01` — PostgreSQL node, private-network only
+
+## Architecture Decisions
+
+### 1. Terraform provisions infrastructure, Ansible configures it
+
+Strict separation of concerns: Terraform is responsible for compute, networking, and cloud-level firewall rules. Ansible is responsible for OS-level configuration, package installation, host-level firewall (UFW), and application deployment. Mixing these responsibilities into a single tool makes the codebase harder to reason about and review.
+
+### 2. Private network isolation for app and db tiers
+
+`app01`, `app02`, and `db01` are provisioned with `public_net { ipv4_enabled = false, ipv6_enabled = false }`. Only `lb01` has a public IPv4/IPv6 address. This is a deliberate Zero Trust choice: the attack surface is reduced to a single host, rather than relying solely on firewall rules to keep internal tiers "effectively" private.
+
+**Key lesson:** cloud providers frequently allocate a public IP by default unless explicitly disabled. Never rely on the default — declare `public_net` explicitly.
+
+### 3. Bastion / jump host pattern via `lb01`
+
+Because app and db nodes have no public IP, all SSH access is routed through `lb01` using OpenSSH's `ProxyJump`:
+
+```
+ssh -o ProxyJump=root@<lb01_public_ip> root@<private_ip>
+```
+
+Important distinction for interviews: `ProxyJump` tunnels the TCP connection through the bastion, but the SSH authentication itself remains end-to-end between the client and the target host. The private key never touches the bastion — a materially different (and safer) setup than copying a private key onto `lb01` and connecting from there.
+
+### 4. Defense in depth: per-tier cloud firewalls
+
+Three separate `hcloud_firewall` resources instead of one shared firewall:
+
+| Firewall | Rules |
+|---|---|
+| `lb-firewall` | 22 (admin IP only), 80, 443 (public) |
+| `app-firewall` | 22 (admin IP only) — no application port exposed publicly, traffic arrives via private network from `lb01` |
+| `db-firewall` | 22 (admin IP only), 5432 (restricted to the private subnet `10.0.1.0/24`) |
+
+Rationale: least privilege per tier. A shared firewall with all ports open would let the db tier "see" rules meant for the public tier, which has no operational justification. In the next phase (Ansible), UFW adds a second, host-level layer on top of this cloud-level layer — redundancy against a single misconfiguration.
+
+### 5. Static private IPs instead of relying on DHCP-style allocation
+
+`lb01` = `10.0.1.10`, `app01`/`app02` = `10.0.1.20`/`10.0.1.21`, `db01` = `10.0.1.30`. Predictable addressing is required downstream: the Ansible inventory, `pg_hba.conf` templating, and HAProxy upstream configuration all depend on knowing these addresses ahead of time.
+
+### 6. Terraform outputs generate the Ansible inventory directly
+
+Rather than manually copying IPs from `terraform output` into an inventory file, an `outputs.tf` + `templatefile()` combination renders a ready-to-use Ansible inventory, including the `ProxyJump` SSH argument per host. This removes a manual, error-prone step from the pipeline and is the direct answer to the interview question: *"How does Ansible know where to go after Terraform provisions the infrastructure?"*
+
+### 7. Restricting SSH to a single admin IP
+
+All three firewalls restrict port 22 to a single `/32` admin IP rather than `0.0.0.0/0`. Trade-off worth stating explicitly in an interview: a dynamic home/ISP IP means this address can change and lock you out. Production-grade alternatives are a VPN/bastion with a static IP, or an automated firewall-update script triggered on IP change. For this lab, manual updates were accepted as sufficient.
+
+### 8. Sizing the db node differently from app/lb nodes
+
+`db01` uses `cx32` (more RAM) vs. `cx22` for `app01`/`app02`/`lb01`, reflecting PostgreSQL's sensitivity to available memory for caching and `shared_buffers`. Not a default — a deliberate sizing decision that should be justifiable, not just copied from the app tier.
+
+## Troubleshooting Log
+
+### Issue: `terraform plan` — output-count mismatch on first read
+
+**Observed:** `terraform apply` reported `Resources: 4 added`, while the preceding `terraform plan` had reported `Plan: 10 to add` (3 firewalls + network + subnet + 2 app servers + db01 + lb01 + ssh key).
+
+**Hypothesis:** Either (a) several resources silently failed to create, or (b) the apply output shown was truncated/partial due to terminal scrollback during copy-paste.
+
+**Test:** Rather than trusting the CLI-reported count, verified actual cloud state independently using the `hcloud` CLI (a source of truth independent of Terraform's own state):
+
+```bash
+hcloud server list
+hcloud firewall list
+hcloud network list
+```
+
+**Result:** All 4 servers, all 3 firewalls (correctly attached to the right server counts), and the network were present and correctly configured. The `4 added` figure was a copy-paste truncation, not a real failure.
+
+**Takeaway:** Never treat a single tool's summary line as ground truth, especially over a terminal that can silently truncate output. Cross-check against an independent source (a separate CLI, a separate query mechanism) before concluding "it worked."
+
+### Verification: end-to-end Zero Trust chain
+
+After provisioning, connectivity was verified layer by layer rather than all at once, to isolate any failure to a specific hop:
+
+1. Direct SSH to the bastion (`lb01`, public IP) — confirms the public entry point and firewall rule for port 22 work.
+2. `ProxyJump` SSH to `app01` and `app02` (private IPs, no public IP) — confirms private network routing and the app-tier firewall rule.
+3. `ProxyJump` SSH to `db01` (private IP, no public IP) — confirms the most restrictive tier is reachable only via the intended path.
+
+All three layers passed, confirming the architecture works operationally, not just on paper.
+
+## Interview Talking Points Summary
+
+- Why Terraform + Ansible are split by responsibility, not merged.
+- Why three separate firewalls instead of one (least privilege, per-tier).
+- Why `public_net` must be explicitly disabled — cloud defaults are not safe defaults.
+- What `ProxyJump` actually does vs. copying keys onto a bastion.
+- Why `-out=tfplan` + `terraform apply tfplan` guarantees plan/apply consistency.
+- Why local Terraform state is acceptable for a lab but not for a team (no locking, no durability) — and what a production alternative looks like (remote backend + state locking).
+- Why CLI summary output should be independently verified rather than trusted at face value.
